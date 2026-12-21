@@ -19,6 +19,7 @@ mod endpoint;
 mod fmt;
 mod history;
 mod identity;
+mod init;
 mod library;
 mod llama;
 mod lock;
@@ -30,6 +31,7 @@ mod netboot_node;
 mod netboot_server;
 mod nodeops;
 mod paths;
+mod pkg;
 mod profile;
 mod proxy;
 mod settings;
@@ -38,6 +40,8 @@ mod swap;
 mod telemetry;
 mod transport;
 mod ui;
+#[path = "../platform/mod.rs"]
+mod platform;
 
 fn main() {
     // Die quietly on a closed pipe (`llmtune --json ... | head`) instead of

@@ -48,6 +48,9 @@ sudo apt install build-essential cmake git libvulkan-dev glslc spirv-headers
 
 # Fedora / RHEL
 sudo dnf install gcc-c++ cmake git vulkan-headers vulkan-loader-devel glslc spirv-headers
+
+# Alpine (OpenRC; doas works in place of sudo)
+doas apk add build-base linux-headers cmake git vulkan-headers vulkan-loader-dev spirv-headers shaderc-dev
 ```
 
 You do not have to memorize this: `llmtune build install vulkan` (and `llmtune

@@ -266,7 +266,21 @@ pub fn run(node: &Node) -> Vec<Check> {
     // cleared unit falls back to the base ExecStart, which can crash-loop if it
     // names a stale/missing binary. `setup` installs it. Checked across every
     // drop-in root (/etc, /run, vendor) - on the netboot image it lives in /run.
-    let safe = crate::swap::dropin_file(&node.llama_unit, "00-llmtune-safe.conf").is_some();
+    // OpenRC has no drop-in dir: both guards live in llmtune's init script
+    // (`${command:-/bin/false}` and supervise-daemon's respawn_max).
+    let openrc_init = if crate::platform::init::is_systemd() {
+        None
+    } else {
+        let svc = node.llama_unit.strip_suffix(".service").unwrap_or(&node.llama_unit);
+        Some(std::fs::read_to_string(format!("/etc/init.d/{svc}")).unwrap_or_default())
+    };
+    let (safe, guard) = match &openrc_init {
+        Some(t) => openrc_guards(t),
+        None => (
+            crate::swap::dropin_file(&node.llama_unit, "00-llmtune-safe.conf").is_some(),
+            crate::swap::dropin_file(&node.llama_unit, "01-llmtune-limits.conf").is_some(),
+        ),
+    };
     out.push(if safe {
         Check::new("crash-safe fallback", Status::Ok, "installed")
     } else {
@@ -282,9 +296,12 @@ pub fn run(node: &Node) -> Vec<Check> {
     // restarts forever. Also confirm the base unit actually carries a StartLimit
     // (a drop-in can set it, but if the base unit predates llmtune the guard
     // drop-in is the only thing standing between a bad load and a wedge).
-    let guard = crate::swap::dropin_file(&node.llama_unit, "01-llmtune-limits.conf").is_some();
     out.push(if guard {
-        Check::new("crash-loop guard", Status::Ok, "installed (StartLimit)")
+        Check::new(
+            "crash-loop guard",
+            Status::Ok,
+            if openrc_init.is_some() { "installed (respawn_max)" } else { "installed (StartLimit)" },
+        )
     } else {
         Check::new(
             "crash-loop guard",
@@ -302,11 +319,30 @@ pub fn run(node: &Node) -> Vec<Check> {
             format!("{} healthy, serving {served}", node.llama_url),
         ));
     } else {
-        out.push(Check::new(
-            "llama-server",
-            Status::Warn,
-            format!("{} not responding (no model served yet)", node.llama_url),
-        ));
+        let (_, configured_port) = crate::nodeops::parse_bind(&node.llama_url);
+        if let Some(running_port) = llama::find_running_llama_port() {
+            if running_port != configured_port {
+                out.push(Check::new(
+                    "llama-server",
+                    Status::Warn,
+                    format!(
+                        "llama-server is running on port {running_port}, but fleet.toml has port {configured_port} (update llama_url)"
+                    ),
+                ));
+            } else {
+                out.push(Check::new(
+                    "llama-server",
+                    Status::Warn,
+                    format!("{} not responding (server down or starting)", node.llama_url),
+                ));
+            }
+        } else {
+            out.push(Check::new(
+                "llama-server",
+                Status::Warn,
+                format!("{} not responding (no model served yet)", node.llama_url),
+            ));
+        }
     }
 
     out
@@ -356,8 +392,30 @@ pub fn worst(checks: &[Check]) -> Status {
     }
 }
 
+/// (safe fallback, crash-loop guard) present in an OpenRC init script?
+/// The fallback must only DEFAULT `command` (conf.d is sourced first), and the
+/// guard is supervise-daemon's respawn cap.
+fn openrc_guards(init: &str) -> (bool, bool) {
+    let has = |k: &str| init.lines().any(|l| l.trim_start().starts_with(k));
+    let safe = init.contains("command=\"${command:-/bin/false}\"");
+    let guard = has("supervisor=\"supervise-daemon\"") && has("respawn_max=");
+    (safe, guard)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn openrc_guards_follow_the_init_script() {
+        let good = crate::setup::openrc_init_text("alice");
+        assert_eq!(openrc_guards(&good), (true, true));
+        // A hard-coded command (the pre-fix template) overrides the conf.d drop-in.
+        let hard = good.replace("${command:-/bin/false}", "/bin/false");
+        assert_eq!(openrc_guards(&hard).0, false);
+        let no_cap: String = good.lines().filter(|l| !l.starts_with("respawn_max")).collect::<Vec<_>>().join("\n");
+        assert_eq!(openrc_guards(&no_cap).1, false);
+        assert_eq!(openrc_guards(""), (false, false));
+    }
+
     use super::*;
 
     #[test]

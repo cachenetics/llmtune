@@ -141,7 +141,7 @@ pub fn spec<'a>(specs: &'a [BuildSpec], name: &str) -> Option<&'a BuildSpec> {
 // ---------------------------------------------------------------------------
 
 /// llmtune's state root - the fixed system home `/var/lib/llmtune` so a user
-/// run and the internal sudo (and models next door) all agree on the path.
+/// run and the elevated build tools (and models next door) all agree on the path.
 /// `LLMTUNE_STATE_DIR` overrides; resolution lives in `paths::shared_state_dir`.
 pub fn state_dir() -> PathBuf {
     crate::paths::shared_state_dir()
@@ -578,7 +578,7 @@ pub fn current_version(name: &str) -> Option<String> {
 /// The current version dir of build `name` (for `LD_LIBRARY_PATH`), if installed.
 pub fn current_dir(name: &str) -> Option<PathBuf> {
     let p = name_dir(name).join("current");
-    // Resolve the symlink so the path is stable for systemd.
+    // Resolve the symlink so the path is stable.
     fs::canonicalize(&p).ok().filter(|p| p.is_dir())
 }
 
@@ -882,44 +882,16 @@ fn dep_in_path(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn distro_id() -> String {
-    fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("ID=")
-                    .map(|v| v.trim_matches('"').to_string())
-            })
-        })
-        .unwrap_or_default()
-}
-
-/// The complete per-distro install command for the Vulkan build toolchain.
-/// Lists ALL required packages (compiler, cmake, git, Vulkan headers + ICD
-/// loader, SPIR-V headers, shader compiler) so a working-but-drifted board that
-/// lost a package to a distro update gets one line to fix it.
 fn install_cmd() -> String {
-    match distro_id().as_str() {
-        "arch" | "cachyos" | "endeavouros" | "manjaro" | "garuda" | "artix" => {
-            "install: sudo pacman -S --needed base-devel cmake git vulkan-headers \
-             vulkan-icd-loader spirv-headers shaderc"
-                .into()
+    if let Some(pm) = crate::platform::pkg::detect_pm() {
+        let pkgs = crate::platform::pkg::toolchain_packages(&pm);
+        if !pkgs.is_empty() {
+            return crate::platform::pkg::install_cmd(&pkgs.join(" "));
         }
-        "debian" | "ubuntu" | "pop" | "linuxmint" | "raspbian" => {
-            "install: sudo apt install build-essential cmake git libvulkan-dev \
-             glslc spirv-headers"
-                .into()
-        }
-        "fedora" | "rhel" | "centos" | "rocky" | "almalinux" => {
-            "install: sudo dnf install gcc-c++ cmake git vulkan-headers \
-             vulkan-loader-devel glslc spirv-headers"
-                .into()
-        }
-        _ => "install the Vulkan build toolchain for your distro: a C++ compiler, \
-              cmake, git, Vulkan headers + ICD loader, SPIR-V headers, and a \
-              shader compiler (glslc/shaderc)"
-            .into(),
     }
+    format!("install the Vulkan build toolchain for your distro: a C++ compiler, \
+        cmake, git, Vulkan headers + ICD loader, SPIR-V headers, and a \
+        shader compiler (glslc/shaderc)")
 }
 
 /// True if any of `candidates` exists on disk (a header dir/file or a library
@@ -971,6 +943,13 @@ pub fn check_build_deps() -> DepReport {
         "/usr/include/spirv",
     ]) {
         missing.push("SPIR-V headers (spirv/, spirv-headers)".into());
+    }
+    // Kernel UAPI headers - llama.cpp's common/ includes <linux/limits.h>.
+    // glibc distros pull them in with the compiler; Alpine ships them only in
+    // `linux-headers`, so a fresh Alpine box passed this preflight and then
+    // failed ~70% into the build.
+    if !Path::new("/usr/include/linux/limits.h").exists() {
+        missing.push("kernel UAPI headers (linux/limits.h - linux-headers)".into());
     }
     DepReport {
         missing,
