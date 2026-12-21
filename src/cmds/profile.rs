@@ -104,7 +104,9 @@ pub(crate) fn cmd_profile_show(cfg: &Config, model: &str, json: bool) -> Result<
     let m = nodeops::resolve_model(node, model)?;
     let profiles = profile::load()?;
     let (p, used_default) = profile::resolve(&profiles, &m.arch, m.quant.as_deref());
-    let effective = swap::adjust_flags(p, &m);
+    // Show what `node load` will actually run: a per-model override wins.
+    let overridden = profile::load_overrides().get(&m.name).cloned();
+    let effective = overridden.clone().unwrap_or_else(|| swap::adjust_flags(p, &m));
     if json {
         let (bin, ld) = p.launch();
         println!(
@@ -118,7 +120,8 @@ pub(crate) fn cmd_profile_show(cfg: &Config, model: &str, json: bool) -> Result<
                 "bin": bin,
                 "ld": ld,
                 "flags": effective,
-                "adjusted": effective != p.flags,
+                "overridden": overridden.is_some(),
+                "adjusted": overridden.is_none() && effective != p.flags,
             }))?
         );
         return Ok(());
@@ -142,7 +145,10 @@ pub(crate) fn cmd_profile_show(cfg: &Config, model: &str, json: bool) -> Result<
     if let Some(ld) = ld {
         println!("ld      {ld}");
     }
-    if effective != p.flags {
+    if overridden.is_some() {
+        println!("flags   {effective}");
+        println!("        (per-model override - `profile set-model --reset` to clear)");
+    } else if effective != p.flags {
         println!("flags   {effective}");
         println!("        (memory-guard adjusted from profile default)");
     } else {

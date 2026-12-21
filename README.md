@@ -28,7 +28,7 @@ start to finish.
 ## Requirements
 
 * An AMD BC-250, or any Linux host that can build and run Vulkan llama.cpp
-* `amdgpu` with a Vulkan loader/ICD, and systemd
+* `amdgpu` with a Vulkan loader/ICD, and systemd or OpenRC (Alpine)
 * A C++/CMake toolchain with `glslc` to build llama.cpp
   (`llmtune doctor` checks all of this and prints install commands)
 * Rust (stable) to build llmtune itself
@@ -48,6 +48,9 @@ sudo apt install build-essential cmake git libvulkan-dev glslc spirv-headers
 
 # Fedora / RHEL
 sudo dnf install gcc-c++ cmake git vulkan-headers vulkan-loader-devel glslc spirv-headers
+
+# Alpine (OpenRC; doas works in place of sudo)
+doas apk add build-base linux-headers cmake git vulkan-headers vulkan-loader-dev spirv-headers shaderc-dev
 ```
 
 You do not have to memorize this: `llmtune build install vulkan` (and `llmtune
@@ -63,7 +66,7 @@ cd llmtune
 ./install.sh    # cargo build --release, installs to /usr/local/bin
 ```
 
-`./install.sh --setup` also runs first-run setup (models dir + systemd
+`./install.sh --setup` also runs first-run setup (models dir + systemd/OpenRC
 service); `--check` runs the preflight afterward. `make install` does the
 same install without the extras. `PREFIX` and `DESTDIR` are honored. To try
 it without installing: `cargo build --release && ./target/release/llmtune doctor`.
@@ -72,7 +75,7 @@ it without installing: `cargo build --release && ./target/release/llmtune doctor
 
 ```sh
 llmtune doctor                 # preflight: GPU stack, toolchain, models dir
-llmtune setup                  # once: models dir + systemd service
+llmtune setup                  # once: models dir + service (systemd or OpenRC)
 llmtune build install vulkan   # once: a pinned llama.cpp build
 llmtune models add https://example.com/Qwen3-8B-Q4_K_M.gguf
 llmtune node load qwen         # serve it (substring match, auto-revert)

@@ -168,13 +168,7 @@ pub(crate) fn cmd_node_server(
         // Remote node: the transport's server_ctl / status carry the op.
         return cmd_node_server_remote(node, &unit, action, json);
     }
-    let is_active = || {
-        std::process::Command::new("systemctl")
-            .args(["is-active", "--quiet", &unit])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
+    let is_active = || crate::init::service_active(&unit);
     match action {
         ServerAction::Status => {
             let active = is_active();
@@ -185,7 +179,7 @@ pub(crate) fn cmd_node_server(
             }
         }
         ServerAction::Stop => {
-            swap::sudo(&["systemctl", "stop", &unit])?;
+            crate::init::service_ctl(&unit, "stop")?;
             if json {
                 println!("{}", serde_json::json!({"unit": unit, "result": "stopped"}));
             } else {
@@ -193,7 +187,7 @@ pub(crate) fn cmd_node_server(
             }
         }
         ServerAction::Start => {
-            swap::sudo(&["systemctl", "start", &unit])?;
+            crate::init::service_ctl(&unit, "start")?;
             if json {
                 println!("{}", serde_json::json!({"unit": unit, "result": "started"}));
             } else {
@@ -201,7 +195,7 @@ pub(crate) fn cmd_node_server(
             }
         }
         ServerAction::Restart => {
-            swap::sudo(&["systemctl", "restart", &unit])?;
+            crate::init::service_ctl(&unit, "restart")?;
             if json {
                 println!(
                     "{}",
@@ -510,15 +504,19 @@ pub(crate) fn cmd_node_api_key(cfg: &Config, cmd: ApiKeyCmd, json: bool) -> Resu
 pub(crate) fn cmd_node_boot_restore(cfg: &Config, install: bool, json: bool) -> Result<()> {
     let node = cfg.local_node();
     if install {
-        let unit = install_restore_hook()?;
+        let unit = install_restore_hook(&node.llama_unit)?;
         if json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({"ok": true, "installed": unit}))?
             );
         } else {
-            println!("[ok]  installed + enabled {unit} - settings re-applied on boot");
-            println!("      (a snapper rollback can revert the unit; re-run `--install` after)");
+            if crate::init::is_systemd() {
+                println!("[ok]  installed + enabled {unit} - settings re-applied on boot");
+                println!("      (a snapper rollback can revert the unit; re-run `--install` after)");
+            } else {
+                println!("[ok]  {unit} starts at boot with the served model + exposure (kept in /etc/conf.d)");
+            }
         }
         return Ok(());
     }
@@ -553,9 +551,19 @@ pub(crate) fn cmd_node_boot_restore(cfg: &Config, install: bool, json: bool) -> 
     Ok(())
 }
 
-/// Write + enable the boot-time systemd oneshot. Runs as the invoking user so it
-/// resolves the same settings + (durable) binary. Returns the unit name.
-pub(crate) fn install_restore_hook() -> Result<String> {
+/// Make the served model come back on boot. systemd: a oneshot restore unit
+/// (model drop-ins live in /run and are gone after a reboot). OpenRC: the
+/// model, flags and exposure are in /etc/conf.d/<svc>, which persists, so
+/// starting the service at boot IS the restore. Returns the service name.
+pub(crate) fn install_restore_hook(llama_unit: &str) -> Result<String> {
+    if crate::init::is_systemd() {
+        install_restore_hook_systemd()
+    } else {
+        install_restore_hook_openrc(llama_unit)
+    }
+}
+
+fn install_restore_hook_systemd() -> Result<String> {
     let bin = std::env::current_exe()?.display().to_string();
     let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
     let unit_name = "llmtune-restore.service";
@@ -573,9 +581,6 @@ pub(crate) fn install_restore_hook() -> Result<String> {
          [Install]\n\
          WantedBy=multi-user.target\n"
     );
-    // /etc on a normal install; /run when /etc's unit dir is read-only (the
-    // NixOS netboot image) - with a --runtime enable, since a persistent
-    // enable would try to symlink into the read-only /etc.
     let dir = swap::unit_install_dir();
     let path_s = format!("{dir}/{unit_name}");
     swap::sudo_tee(std::path::Path::new(&path_s), &unit)?;
@@ -588,10 +593,28 @@ pub(crate) fn install_restore_hook() -> Result<String> {
     Ok(unit_name.to_string())
 }
 
+fn install_restore_hook_openrc(llama_unit: &str) -> Result<String> {
+    let svc = llama_unit.strip_suffix(".service").unwrap_or(llama_unit).to_string();
+    // No restore hook on OpenRC: it would have to run llmtune as the user at
+    // boot, and llmtune then escalates to restart the service - with a
+    // password-protected doas that waits on a prompt nobody can answer and
+    // holds up every service after it (seen: tailscale, ntpd, watchdog).
+    swap::sudo(&["rc-update", "add", &svc, "default"])?;
+    // Retire the hook earlier versions installed.
+    if std::path::Path::new("/etc/init.d/llmtune-restore").exists() {
+        let _ = swap::sudo(&["rc-update", "del", "llmtune-restore", "default"]);
+        let _ = swap::sudo(&["rm", "-f", "/etc/init.d/llmtune-restore"]);
+    }
+    Ok(svc)
+}
+
 pub(crate) fn cmd_node_unload(cfg: &Config, sel: Option<&str>, json: bool) -> Result<()> {
     let node = resolve_target(cfg, sel)?;
     match node.transport {
-        crate::config::Transport::Local => swap::clear_dropin(&node.llama_unit)?,
+        crate::config::Transport::Local => {
+            let fmt = swap::DropinFormat::detect();
+            swap::clear_dropin(&node.llama_unit, fmt)?
+        }
         _ => transport::for_node(node)?.unload()?,
     }
     if json {
@@ -612,16 +635,29 @@ pub(crate) fn cmd_node_unload(cfg: &Config, sel: Option<&str>, json: bool) -> Re
     Ok(())
 }
 
-/// `node logs` - tail (or follow) llama-server's own journal on the local
-/// node. `reject_remote` has already confirmed `--node` wasn't a remote
+/// `node logs` - tail (or follow) llama-server's journal on the local
+/// node. systemd: journalctl -u <unit>; OpenRC: tail /var/log/messages.
+/// `reject_remote` has already confirmed `--node` wasn't a remote
 /// selector by the time this runs. There is no `--json` form: this is a live
 /// text stream, not a value.
 pub(crate) fn cmd_node_logs(cfg: &Config, lines: usize, follow: bool) -> Result<()> {
     let node = cfg.local_node();
-    let status = std::process::Command::new("journalctl")
-        .args(nodeops::logs_argv(&node.llama_unit, lines, follow))
-        .status()
-        .map_err(|e| anyhow::anyhow!("running journalctl (is it installed?): {e}"))?;
+    let status = if crate::init::is_systemd() {
+        std::process::Command::new("journalctl")
+            .args(nodeops::logs_argv(&node.llama_unit, lines, follow))
+            .status()
+            .map_err(|e| anyhow::anyhow!("running journalctl (is it installed?): {e}"))
+        } else {
+            let mut cmd = std::process::Command::new("tail");
+            let mut args = vec!["-n".to_string(), lines.to_string()];
+            if follow {
+                args.push("-F".to_string());
+            }
+            args.push("/var/log/messages".to_string());
+            cmd.args(args).status()
+                .map_err(|e| anyhow::anyhow!("running tail (is it installed?): {e}"))
+        };
+    let status = status?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
@@ -981,3 +1017,4 @@ mod tests {
         assert!((m.size_gib - 6.5).abs() < 0.06, "rounded to one decimal");
     }
 }
+

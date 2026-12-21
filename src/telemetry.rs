@@ -6,6 +6,11 @@
 //! core clock (boosts under load), the UMC/memory clock (locked ~450 MHz here),
 //! and the GFX die temperature. Safe sysfs read, no SMN/ioctl.
 //!
+//! The GFX clock comes from the hwmon `sclk` sensor (`freq1_input`, Hz) when it
+//! exists: on kernel 6.18 the blob's `current_gfxclk` slot (offset 76) holds a
+//! 0-100 busy-like figure instead of MHz (6 idle / 100 under load while hwmon and
+//! `pp_dpm_sclk` both read 350 / 1500 MHz), so the blob value is only a fallback.
+//!
 //! NOTE: reading this while a GPU compute job is in flight can race on the BC-250,
 //! so we sample around a bench run, not in its hot path.
 
@@ -44,7 +49,11 @@ pub struct Telemetry {
 /// a BC-250 / no amdgpu). UMA memory rides along when /proc/meminfo is
 /// readable; a failed memory read never drops the GPU reading.
 pub fn read() -> Option<Telemetry> {
-    let mut t = parse(&fs::read(gpu_metrics_path()?).ok()?)?;
+    let dev = gpu_device()?;
+    let mut t = parse(&fs::read(dev.join("gpu_metrics")).ok()?)?;
+    if let Some(mhz) = hwmon_sclk_mhz(&dev) {
+        t.gfxclk_mhz = mhz;
+    }
     if let Some((used, total)) = fs::read_to_string("/proc/meminfo")
         .ok()
         .as_deref()
@@ -114,15 +123,38 @@ fn parse(b: &[u8]) -> Option<Telemetry> {
     })
 }
 
-fn gpu_metrics_path() -> Option<PathBuf> {
+/// The amdgpu device dir that has both a metrics blob and DPM clock tables.
+fn gpu_device() -> Option<PathBuf> {
     for entry in fs::read_dir("/sys/class/drm").ok()?.flatten() {
         let dev = entry.path().join("device");
-        let f = dev.join("gpu_metrics");
-        if f.exists() && dev.join("pp_dpm_sclk").exists() {
-            return Some(f);
+        if dev.join("gpu_metrics").exists() && dev.join("pp_dpm_sclk").exists() {
+            return Some(dev);
         }
     }
     None
+}
+
+/// The kernel's current GFX clock from the device's hwmon `sclk` sensor.
+fn hwmon_sclk_mhz(dev: &std::path::Path) -> Option<u16> {
+    for h in fs::read_dir(dev.join("hwmon")).ok()?.flatten() {
+        let h = h.path();
+        for i in 1..=4 {
+            let label = fs::read_to_string(h.join(format!("freq{i}_label"))).unwrap_or_default();
+            if label.trim() == "sclk" {
+                return fs::read_to_string(h.join(format!("freq{i}_input")))
+                    .ok()
+                    .as_deref()
+                    .and_then(parse_hz_mhz);
+            }
+        }
+    }
+    None
+}
+
+/// hwmon `freqN_input` text (Hz) -> MHz. Pure, for tests.
+fn parse_hz_mhz(text: &str) -> Option<u16> {
+    let hz: u64 = text.trim().parse().ok()?;
+    u16::try_from((hz + 500_000) / 1_000_000).ok().filter(|&m| m > 0)
 }
 
 /// Accumulates telemetry samples over a bench run.
@@ -275,6 +307,15 @@ mod tests {
         assert_eq!(back.power_w, Some(38.1));
         assert_eq!(back.mem_total_mib, Some(15680));
         assert_eq!(back.mem_used_mib, Some(10340));
+    }
+
+    #[test]
+    fn parse_hz_mhz_reads_hwmon_sclk() {
+        assert_eq!(parse_hz_mhz("1500000000\n"), Some(1500));
+        assert_eq!(parse_hz_mhz("350000000"), Some(350));
+        assert_eq!(parse_hz_mhz("0"), None);
+        assert_eq!(parse_hz_mhz("garbage"), None);
+        assert_eq!(parse_hz_mhz("99999999999999"), None);
     }
 
     #[test]
