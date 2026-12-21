@@ -85,6 +85,9 @@ pub fn openrc_init_text(user: &str) -> String {
          \n\
          start_pre() {{\n\
          \tcheckpath -d -o {user} /var/log/openrc\n\
+         \t# the log file too: left owned by a previous service user, the\n\
+         \t# server cannot open its output and exits before logging anything\n\
+         \tcheckpath -f -o {user} -m 0640 \"$output_log\"\n\
          }}\n\
          \n\
          depend() {{\n\
@@ -604,6 +607,7 @@ mod openrc_template_tests {
     #[test]
     fn uses_supervise_daemon_log_and_respawn_variables() {
         let t = openrc_init_text("alice");
+        assert!(t.contains("checkpath -f -o alice -m 0640 \"$output_log\""), "{t}");
         assert!(t.contains("output_log=") && t.contains("error_log=") && t.contains("input_file="));
         assert!(!t.lines().any(|l| l.starts_with("output=") || l.starts_with("input=")));
         assert!(t.contains("respawn_max=") && t.contains("respawn_period="));
