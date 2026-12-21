@@ -508,6 +508,22 @@ pub fn run(cfg: &Config, opts: &Opts) -> Result<()> {
         println!("[next] build the engine:  llmtune build vulkan");
     }
 
+    // Same story for the engine tree: a build made by a root setup is
+    // root-owned, and the user's own `llmtune build install/update` then
+    // fails creating its staging dir. Hand builds/ and src/ to the user.
+    if let (true, Some(user)) = (swap::is_root(), crate::platform::init::invoking_user()) {
+        let state = crate::paths::shared_state_dir();
+        for sub in ["builds", "src"] {
+            let d = state.join(sub);
+            if d.is_dir() {
+                let d = d.display().to_string();
+                if let Err(e) = swap::sudo(&["chown", "-R", &user, &d]) {
+                    println!("[warn] could not hand {d} to {user}: {e:#}");
+                }
+            }
+        }
+    }
+
     println!("\nsetup done. once a build + a model are present:  llmtune node load <name>");
     Ok(())
 }
