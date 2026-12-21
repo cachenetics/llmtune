@@ -141,11 +141,11 @@ pub fn fleet_toml(models_dir: &str, llama_unit: &str, llama_url: &str) -> String
     )
 }
 
-/// The invoking user - the real user even under `sudo` (SUDO_USER), else $USER.
+/// The invoking user - the real user even under `sudo`/`doas`, else $USER.
 fn current_user() -> String {
-    std::env::var("SUDO_USER")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "root".to_string())
+    crate::platform::init::invoking_user()
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "root".to_string())
 }
 
 /// Where an existing unit named `unit` lives, if any (so setup never clobbers a

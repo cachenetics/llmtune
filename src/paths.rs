@@ -118,9 +118,7 @@ fn config_dir_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
 /// `/etc/passwd` (no libc pwd dependency). `None` when not under sudo, when the
 /// invoker is root, or when the entry can't be found.
 fn sudo_invoker_home() -> Option<PathBuf> {
-    let user = std::env::var("SUDO_USER")
-        .ok()
-        .filter(|u| !u.is_empty() && u != "root")?;
+    let user = crate::platform::init::invoking_user()?;
     let passwd = fs::read_to_string("/etc/passwd").ok()?;
     home_from_passwd(&passwd, &user)
 }

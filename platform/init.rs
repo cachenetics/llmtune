@@ -71,6 +71,34 @@ pub fn service_stop(unit: &str) -> Result<()> {
 // Privileged Execution & Root Helpers (moved from src/swap.rs)
 // ==========================================================================
 
+/// The real user behind an escalation: `SUDO_USER` (sudo) or `DOAS_USER`
+/// (doas, Alpine's default). None when not escalated or escalated from root.
+pub fn invoking_user() -> Option<String> {
+    invoking_user_from(std::env::var("SUDO_USER").ok(), std::env::var("DOAS_USER").ok())
+}
+
+fn invoking_user_from(sudo: Option<String>, doas: Option<String>) -> Option<String> {
+    [sudo, doas]
+        .into_iter()
+        .flatten()
+        .find(|u| !u.is_empty() && u != "root")
+}
+
+#[cfg(test)]
+mod invoking_user_tests {
+    use super::invoking_user_from;
+
+    #[test]
+    fn sudo_or_doas_user_wins_root_and_empty_do_not() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(invoking_user_from(s("alice"), None), s("alice"));
+        assert_eq!(invoking_user_from(None, s("bob")), s("bob"));
+        assert_eq!(invoking_user_from(s(""), s("bob")), s("bob"));
+        assert_eq!(invoking_user_from(s("root"), None), None);
+        assert_eq!(invoking_user_from(None, None), None);
+    }
+}
+
 pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
