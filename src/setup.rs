@@ -165,6 +165,27 @@ pub(crate) fn gpu_groups_missing(etc_group: &str, user: &str) -> Vec<String> {
         .collect()
 }
 
+/// chown the llmtune config dir (recursively) and, if root-owned, its parent
+/// (~/.config) to `user`. Best-effort; only called when running as root.
+fn give_config_dir_to(user: &str, fleet: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Some(dir) = fleet.parent() else { return };
+    if !dir.is_dir() {
+        return;
+    }
+    let owned_by_root = |p: &Path| std::fs::metadata(p).map(|m| m.uid() == 0).unwrap_or(false);
+    if let Some(parent) = dir.parent() {
+        if owned_by_root(parent) && parent.ends_with(".config") {
+            let _ = swap::sudo(&["chown", user, &parent.display().to_string()]);
+        }
+    }
+    let d = dir.display().to_string();
+    match swap::sudo(&["chown", "-R", user, &d]) {
+        Ok(()) => println!("[ok]   {d} owned by {user}"),
+        Err(e) => println!("[warn] could not hand {d} to {user}: {e:#}"),
+    }
+}
+
 fn add_user_to_group(user: &str, group: &str) -> Result<()> {
     // shadow's usermod where present, else busybox addgroup (Alpine).
     if Path::new("/usr/sbin/usermod").exists() || Path::new("/sbin/usermod").exists() {
@@ -433,6 +454,14 @@ pub fn run(cfg: &Config, opts: &Opts) -> Result<()> {
             }
         }
         None => println!("[skip] no $HOME - cannot place fleet.toml"),
+    }
+    // Run as root for a user (`sudo`/`doas llmtune setup`): the config dir we
+    // just created is root-owned, so the user's own llmtune could not write
+    // settings.toml - remembering the served model failed silently and
+    // boot-restore had nothing to restore. Hand it (and a root-owned
+    // ~/.config we created) back. Also repairs boxes set up before this fix.
+    if let (true, Some(user), Some(p)) = (swap::is_root(), crate::platform::init::invoking_user(), fleet_path()) {
+        give_config_dir_to(&user, &p);
     }
 
     // 4. Build Toolchain & Engine.

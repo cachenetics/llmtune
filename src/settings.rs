@@ -143,9 +143,16 @@ pub fn set_served_model(model: &str) {
         Some(p) => p,
         None => return,
     };
-    let _ = paths::edit_toml_secret(&path, HEADER, |f: &mut SettingsFile| {
+    if let Err(e) = paths::edit_toml_secret(&path, HEADER, |f: &mut SettingsFile| {
         f.served_model = Some(model.to_string());
-    });
+    }) {
+        // Don't fail the load, but say so: boot-restore can't bring the model
+        // back after a reboot without this (e.g. a root-owned config dir).
+        eprintln!(
+            "[warn] could not remember `{model}` for boot-restore ({}): {e:#}",
+            path.display()
+        );
+    }
 }
 
 /// Generate a random API key (24 bytes of /dev/urandom, hex). Falls back to a
