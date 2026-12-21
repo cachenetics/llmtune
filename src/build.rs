@@ -155,7 +155,7 @@ fn name_dir(name: &str) -> PathBuf {
     builds_root().join(name)
 }
 
-fn source_dir(name: &str) -> PathBuf {
+pub(crate) fn source_dir(name: &str) -> PathBuf {
     state_dir().join("src").join(name)
 }
 
@@ -589,11 +589,21 @@ pub fn current_dir(name: &str) -> Option<PathBuf> {
 /// The real build seam: a persistent git checkout under the state dir, configured
 /// and compiled with cmake; the resulting `build/bin/*` (executables + runtime
 /// libs) are copied into the staging dir.
-pub struct RealBuilder;
+pub struct RealBuilder {
+    /// When set, build-step output goes to this file instead of the terminal
+    /// (`setup` uses it: a full llama.cpp compile log buried the setup report).
+    log: Option<PathBuf>,
+}
 
 impl RealBuilder {
     pub fn new() -> Self {
-        RealBuilder
+        RealBuilder { log: None }
+    }
+
+    /// Quiet builder: append every build step's output to `log`; a failure's
+    /// error carries the log's tail and path.
+    pub fn with_log(log: PathBuf) -> Self {
+        RealBuilder { log: Some(log) }
     }
 }
 
@@ -638,6 +648,7 @@ impl Builder for RealBuilder {
         // Clone (blobless, fast) or fetch the persistent source checkout.
         if src.join(".git").is_dir() {
             run_status(
+                self.log.as_deref(),
                 "git",
                 &[
                     "-C",
@@ -655,6 +666,7 @@ impl Builder for RealBuilder {
                 fs::create_dir_all(parent)?;
             }
             run_status(
+                self.log.as_deref(),
                 "git",
                 &[
                     "clone",
@@ -667,6 +679,7 @@ impl Builder for RealBuilder {
             .context("git clone")?;
         }
         run_status(
+            self.log.as_deref(),
             "git",
             &[
                 "-C",
@@ -690,13 +703,14 @@ impl Builder for RealBuilder {
             build_dir.to_string_lossy().into_owned(),
         ];
         cfg.extend(spec.cmake_flags.split_whitespace().map(|s| s.to_string()));
-        run_status("cmake", &str_args(&cfg), None).context("cmake configure")?;
+        run_status(self.log.as_deref(), "cmake", &str_args(&cfg), None).context("cmake configure")?;
         // Cap parallelism to what RAM can feed: `ggml-vulkan.cpp` is one huge
         // translation unit (~3 GB resident), so a bare `-j` (all cores) sends a
         // 16 GB BC-250 into swap and looks hung. `build_jobs()` honors
         // CMAKE_BUILD_PARALLEL_LEVEL, else derives a memory-aware count.
         let jobs = build_jobs();
         run_status(
+            self.log.as_deref(),
             "cmake",
             &[
                 "--build",
@@ -774,19 +788,40 @@ fn run_capture(cmd: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Run a command for its exit status, streaming its output to the user's terminal
-/// (so a long compile shows progress); error carries a short note on failure.
-fn run_status(cmd: &str, args: &[&str], cwd: Option<&Path>) -> Result<()> {
+/// Run a command for its exit status. With no `log`, its output streams to the
+/// user's terminal (so a long compile shows progress); with a `log`, output is
+/// appended there and a failure's error carries the log tail and path.
+fn run_status(log: Option<&Path>, cmd: &str, args: &[&str], cwd: Option<&Path>) -> Result<()> {
     let mut c = Command::new(cmd);
     c.args(args);
     if let Some(d) = cwd {
         c.current_dir(d);
     }
+    if let Some(path) = log {
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("opening build log {}", path.display()))?;
+        c.stdout(f.try_clone()?).stderr(f);
+    }
     let st = c
         .status()
         .with_context(|| format!("spawning `{cmd}` (is it installed?)"))?;
     if !st.success() {
-        bail!("`{cmd} {}` failed ({st})", args.join(" "));
+        match log {
+            Some(path) => {
+                let tail = fs::read_to_string(path)
+                    .map(|t| tail_lines(&t, 15))
+                    .unwrap_or_default();
+                bail!(
+                    "`{cmd} {}` failed ({st}); last lines of {}:\n{tail}",
+                    args.join(" "),
+                    path.display()
+                );
+            }
+            None => bail!("`{cmd} {}` failed ({st})", args.join(" ")),
+        }
     }
     Ok(())
 }

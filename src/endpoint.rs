@@ -274,7 +274,18 @@ mod tests {
             .clone();
         node.llama_url = "http://127.0.0.1:8080/".into();
         let e = probe(&node);
-        assert_eq!(e.base_url, "http://127.0.0.1:8080");
-        assert_eq!(e.openai_base, "http://127.0.0.1:8080/v1");
+        // probe() reads the real user settings: on a host whose endpoint is
+        // exposed, base_url is the LAN address instead of 127.0.0.1. Assert what
+        // this test is about (no trailing slash) on either.
+        let host = if crate::settings::exposed() {
+            crate::settings::lan_ip().map(|ip| format!("http://{ip}:8080"))
+        } else {
+            Some("http://127.0.0.1:8080".to_string())
+        };
+        if let Some(h) = host {
+            assert_eq!(e.base_url, h);
+        }
+        assert!(!e.base_url.ends_with('/'), "{}", e.base_url);
+        assert_eq!(e.openai_base, format!("{}/v1", e.base_url));
     }
 }

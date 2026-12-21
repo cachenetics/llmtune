@@ -112,10 +112,10 @@ pub enum RootMethod {
 pub static ROOT_METHOD: OnceLock<RootMethod> = OnceLock::new();
 
 fn detect_root_method() -> RootMethod {
-    let _has_doas = Command::new("which")
-        .arg("doas")
-        .status()
-        .map(|s| s.success())
+    // A PATH lookup, not `which doas`: that inherited stdout (printing
+    // "/usr/bin/doas" into setup/load output) and needs `which` installed.
+    let _has_doas = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join("doas").is_file()))
         .unwrap_or(false);
 
     let has_sudo = Command::new("sudo")

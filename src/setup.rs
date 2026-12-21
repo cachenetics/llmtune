@@ -141,6 +141,40 @@ pub fn fleet_toml(models_dir: &str, llama_unit: &str, llama_url: &str) -> String
     )
 }
 
+/// GPU groups that exist on this host but `user` is not a member of.
+fn missing_gpu_groups(user: &str) -> Vec<String> {
+    let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    gpu_groups_missing(&groups, user)
+}
+
+/// Pure part of [`missing_gpu_groups`]: parse /etc/group text.
+pub(crate) fn gpu_groups_missing(etc_group: &str, user: &str) -> Vec<String> {
+    ["video", "render"]
+        .iter()
+        .filter_map(|want| {
+            let line = etc_group
+                .lines()
+                .find(|l| l.split(':').next() == Some(*want))?;
+            let members = line.rsplit(':').next().unwrap_or("");
+            if members.split(',').any(|m| m.trim() == user) {
+                None
+            } else {
+                Some(want.to_string())
+            }
+        })
+        .collect()
+}
+
+fn add_user_to_group(user: &str, group: &str) -> Result<()> {
+    // shadow's usermod where present, else busybox addgroup (Alpine).
+    if Path::new("/usr/sbin/usermod").exists() || Path::new("/sbin/usermod").exists() {
+        swap::sudo(&["usermod", "-aG", group, user])
+    } else {
+        swap::sudo(&["addgroup", user, group])
+    }
+    .with_context(|| format!("adding {user} to {group}"))
+}
+
 /// The invoking user - the real user even under `sudo`/`doas`, else $USER.
 fn current_user() -> String {
     crate::platform::init::invoking_user()
@@ -352,6 +386,26 @@ pub fn run(cfg: &Config, opts: &Opts) -> Result<()> {
         } else {
             println!("[skip] OpenRC init script not written");
         }
+        // GPU access. systemd grants it per-unit (SupplementaryGroups=video
+        // render); OpenRC's supervise-daemon only applies the user's own groups
+        // (initgroups), so the service user must be a member. Alpine's render
+        // node happens to be 0666, but card*/telemetry nodes are video-only.
+        if user != "root" {
+            let missing = missing_gpu_groups(&user);
+            if missing.is_empty() {
+                println!("[ok]   {user} is in the GPU groups");
+            } else if confirm(
+                &format!("add {user} to GPU group(s) {} (OpenRC has no per-service groups)?", missing.join(", ")),
+                opts.assume_yes,
+            ) {
+                for g in &missing {
+                    add_user_to_group(&user, g)?;
+                }
+                println!("[ok]   added {user} to {} (applies on the next service start)", missing.join(", "));
+            } else {
+                println!("[skip] {user} not added to {} - the GPU may be inaccessible", missing.join(", "));
+            }
+        }
         // /etc/conf.d/<svc> is also where `node load` stages the per-model
         // config, so only seed it when absent - rewriting it here would silently
         // unload whatever model is configured.
@@ -409,7 +463,13 @@ pub fn run(cfg: &Config, opts: &Opts) -> Result<()> {
             let spec = build::spec(&specs, "vulkan")
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("no vulkan build recipe in builds.toml"))?;
-            let mut builder = build::RealBuilder::new();
+            let log = build::source_dir("vulkan").with_extension("build.log");
+            let _ = std::fs::remove_file(&log);
+            println!(
+                "[run]  building llama.cpp `vulkan` (10-20 min) - output in {}",
+                log.display()
+            );
+            let mut builder = build::RealBuilder::with_log(log);
             build::install(&spec, &mut builder, build::DEFAULT_RETAIN)
         }) {
             Ok(out) => println!("[ok]   built and installed vulkan build ({})", out.slug),
@@ -468,6 +528,17 @@ mod tests {
 #[cfg(test)]
 mod openrc_template_tests {
     use super::openrc_init_text;
+
+    #[test]
+    fn gpu_groups_missing_reads_membership() {
+        let g = "wheel:x:10:root,alice\nvideo:x:27:root,alice\nrender:x:998:\naudio:x:18:alice\n";
+        assert!(super::gpu_groups_missing(g, "alice") == vec!["render".to_string()]);
+        assert!(super::gpu_groups_missing(g, "bob") == vec!["video".to_string(), "render".to_string()]);
+        // A group that doesn't exist on the host is not demanded.
+        assert!(super::gpu_groups_missing("video:x:27:alice\n", "alice").is_empty());
+        // "alicex" is not "alice".
+        assert!(super::gpu_groups_missing("video:x:27:alicex\n", "alice") == vec!["video".to_string()]);
+    }
 
     // openrc-run sources /etc/conf.d/<svc> before the init script, so anything the
     // per-model drop-in sets must only be defaulted here, never assigned outright.
