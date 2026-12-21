@@ -589,7 +589,11 @@ fn install_restore_hook_systemd() -> Result<String> {
 
 fn install_restore_hook_openrc() -> Result<String> {
     let bin = std::env::current_exe()?.display().to_string();
-    let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+    // Under doas/sudo $USER is root: run the hook as the real user, whose
+    // ~/.config/llmtune holds the remembered model + exposure.
+    let user = crate::platform::init::invoking_user()
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "root".to_string());
     let script = openrc_restore_script(&bin, &user);
     swap::sudo_tee(std::path::Path::new("/etc/init.d/llmtune-restore"), &script)?;
     swap::sudo(&["chmod", "+x", "/etc/init.d/llmtune-restore"])?;
