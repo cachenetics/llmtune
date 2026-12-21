@@ -231,7 +231,22 @@ fn quant_from_name(name: &str) -> Option<String> {
 /// True for a chat/generation model (we exclude embedding/rerank models).
 pub fn is_chat_model(name: &str) -> bool {
     let n = name.to_lowercase();
-    !n.contains("embedding") && !n.contains("embed") && !n.contains("rerank")
+    // `mmproj-*.gguf` is a multimodal projector (vision/audio encoder), loaded
+    // WITH a model via `--mmproj`, never served on its own.
+    !n.contains("embedding")
+        && !n.contains("embed")
+        && !n.contains("rerank")
+        && !n.starts_with("mmproj")
+}
+
+#[cfg(test)]
+mod chat_model_filter_tests {
+    #[test]
+    fn projector_files_are_not_models() {
+        assert!(!super::is_chat_model("mmproj-Qwen3-ASR-1.7B-Q8_0.gguf"));
+        assert!(!super::is_chat_model("MMPROJ-x.gguf"));
+        assert!(super::is_chat_model("Qwen3-ASR-1.7B-Q8_0.gguf"));
+    }
 }
 
 /// Architecture families with recurrent / hybrid state-space blocks. These
